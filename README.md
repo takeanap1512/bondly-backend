@@ -59,11 +59,3 @@ Chất không có cấu dạng 3D trên PubChem (muối, ion như NaCl) trả v�
 | `src/types.ts` | Kiểu dùng chung (bản sao của `lib/types.ts` bên frontend, sửa cả hai) |
 | `src/server.ts` | Chạy local bằng `app.listen` |
 | `api/index.ts`, `vercel.json` | Điểm vào khi deploy Vercel |
-
-## Deploy lên Vercel
-
-1. *Add New → Project* → chọn repo này (Root Directory để mặc định). Framework: Other.
-2. Thêm biến `GEMINI_API_KEY`. Deploy và ghi lại URL.
-3. Sau khi deploy frontend, quay lại đặt `FRONTEND_ORIGIN` = URL frontend rồi redeploy, nếu không trình duyệt bị CORS chặn.
-
-`vercel.json` chuyển mọi đường dẫn về `api/index.ts` và cho hàm chạy tối đa 120 giây.
