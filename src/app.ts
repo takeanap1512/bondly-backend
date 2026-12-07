@@ -8,7 +8,13 @@ import { buildUserMessage, CHAT_SCHEMA, SYSTEM_PROMPT } from "./prompt";
 import { TOPIC_BRIEFS } from "./topics";
 import type { ChatResponse, ChatTurn, Lang } from "./types";
 
-const MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+// Danh sách model xoay vòng (phân tách bằng dấu phẩy). Mỗi model có quota free riêng nên chia tải giữa chúng.
+const MODELS = (process.env.GEMINI_MODELS || process.env.GEMINI_MODEL || "gemini-3.8-flash")
+  .split(",")
+  .map((m) => m.trim())
+  .filter(Boolean);
+const MODEL = MODELS.join(", ");
+let rr = 0;
 const LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 8);
 const MAX_HISTORY = 10; // số lượt gần nhất gửi kèm cho Gemini
 
@@ -64,7 +70,7 @@ function errorMessage(err: unknown): string {
     }
     if (err.status === 503) return "Gemini đang quá tải, thử lại sau ít giây nhé.";
     if (err.status === 429) return "Gemini đang bị giới hạn tốc độ hoặc hết quota, thử lại sau ít giây.";
-    if (err.status === 404) return `Không tìm thấy model "${MODEL}". Đặt GEMINI_MODEL thành một model có trong tài khoản của bạn.`;
+    if (err.status === 404) return `Không tìm thấy model trong "${MODEL}". Kiểm tra GEMINI_MODELS, mỗi tên phải là một model có trong tài khoản của bạn.`;
     return `Lỗi Gemini (${err.status}): ${text.slice(0, 300)}`;
   }
   return err instanceof Error ? err.message : "Lỗi không xác định.";
@@ -72,17 +78,28 @@ function errorMessage(err: unknown): string {
 
 // ---------------------------------------------------------------- Gemini
 
-/** Gemini thỉnh thoảng trả 503 (quá tải) hoặc 500: thử lại tối đa 2 lần với thời gian chờ tăng dần. */
-async function withRetry<T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      const transient = err instanceof ApiError && (err.status === 503 || err.status === 500);
-      if (!transient || attempt >= 2 || signal.aborted) throw err;
-      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+/**
+ * Xoay vòng model: mỗi request bắt đầu từ model kế tiếp (round-robin); nếu model đó trả 503/500/429/404
+ * thì đổi ngay sang model sau trong danh sách. Hết một vòng mà vẫn lỗi thì chờ chút rồi thử lại một vòng nữa.
+ */
+async function withModels<T>(fn: (model: string) => Promise<T>, signal: AbortSignal): Promise<T> {
+  const start = rr++ % MODELS.length;
+  let last: unknown;
+  for (let round = 0; round < 2; round++) {
+    for (let i = 0; i < MODELS.length; i++) {
+      const model = MODELS[(start + i) % MODELS.length];
+      try {
+        return await fn(model);
+      } catch (err) {
+        last = err;
+        const next = err instanceof ApiError && [429, 500, 503, 404].includes(err.status ?? 0);
+        if (!next || signal.aborted) throw err;
+        console.warn(`[gemini] ${model} -> ${(err as ApiError).status}, đổi model`);
+      }
     }
+    await new Promise((r) => setTimeout(r, 1500));
   }
+  throw last;
 }
 
 /** Gemini trả lời câu hỏi và chỉ ra các chất cần dựng 3D. */
@@ -110,8 +127,8 @@ async function ask(
   }
 
   const ai = new GoogleGenAI({ apiKey });
-  const result = await withRetry(() => ai.models.generateContent({
-    model: MODEL,
+  const result = await withModels((model) => ai.models.generateContent({
+    model,
     contents: [
       ...history.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
       { role: "user", parts: [{ text: buildUserMessage({ query, shown, lang, brief }) }] },
