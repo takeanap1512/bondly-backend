@@ -38,4 +38,45 @@ export interface ChatResponse {
   reply: string;
   molecules: MoleculeData[];
   warnings: string[];
+  mechanism?: Mechanism;
+}
+
+// ---------------------------------------------------------------- cơ chế từng bước
+
+export type Lang = "vi" | "en" | "fr";
+export type V3 = [number, number, number];
+export type ShapeKind = "sphere" | "box" | "cylinder" | "cone" | "torus" | "capsule" | "arrow";
+
+export interface Motion {
+  type: "spin" | "pulse" | "bob" | "travel";
+  speed?: number;
+  amp?: number;
+  to?: V3; // đích của "travel" (đi từ pos tới "to" rồi lặp lại)
+}
+
+/** Một vật trong cảnh: phân tử thật (từ PubChem) hoặc hình khối minh họa. */
+export interface SceneItem {
+  id: string; // giữ nguyên id giữa các bước để app làm chuyển động mượt
+  kind: "molecule" | "shape";
+  ref?: string; // kind = molecule: khóa trong Mechanism.species
+  shape?: ShapeKind;
+  color?: string; // tên màu hoặc #hex
+  look?: "solid" | "glass" | "glow";
+  size?: number | V3; // molecule: bán kính bao; shape: kích thước
+  pos: V3;
+  rot?: V3; // độ
+  label?: string;
+  motion?: Motion;
+}
+
+export interface MechStep {
+  title: string;
+  narration: string;
+  items: SceneItem[];
+}
+
+export interface Mechanism {
+  title: string;
+  steps: MechStep[];
+  species: Record<string, MoleculeData>;
 }

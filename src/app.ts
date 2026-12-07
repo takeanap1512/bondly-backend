@@ -2,8 +2,11 @@ import express, { type Request, type Response } from "express";
 import cors from "cors";
 import { ApiError, GoogleGenAI } from "@google/genai";
 import { resolveCompound, type CompoundRequest } from "./chem";
-import { CHAT_SCHEMA, SYSTEM_PROMPT, withShown } from "./prompt";
-import type { ChatResponse, ChatTurn } from "./types";
+import { buildMechanism } from "./mechanism";
+import { mockMechanism } from "./mock";
+import { buildUserMessage, CHAT_SCHEMA, SYSTEM_PROMPT } from "./prompt";
+import { TOPIC_BRIEFS } from "./topics";
+import type { ChatResponse, ChatTurn, Lang } from "./types";
 
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 const LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 8);
@@ -69,15 +72,25 @@ function errorMessage(err: unknown): string {
 // ---------------------------------------------------------------- Gemini
 
 /** Gemini trả lời câu hỏi và chỉ ra các chất cần dựng 3D. */
+interface Asked {
+  reply: string;
+  items: CompoundRequest[];
+  mechanismTitle: unknown;
+  steps: unknown;
+}
+
 async function ask(
   query: string,
   history: ChatTurn[],
   shown: string[],
+  lang: Lang,
+  brief: string | undefined,
+  topic: string,
   signal: AbortSignal,
-): Promise<{ reply: string; items: CompoundRequest[] }> {
+): Promise<Asked> {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
   // MOCK=1: bỏ qua Gemini, coi câu nhập là tên/công thức và tra thẳng PubChem.
-  if (process.env.MOCK === "1") return { reply: `Đang tra "${query}" trên PubChem.`, items: [{ query }] };
+  if (process.env.MOCK === "1") return { reply: `Đang tra "${query}" trên PubChem.`, items: brief ? [] : [{ query }], ...(brief ? mockMechanism(topic) : { mechanismTitle: "", steps: [] }) };
   if (!apiKey) {
     throw new Error("Backend chưa có GEMINI_API_KEY. Hãy đặt biến môi trường (hoặc MOCK=1 để tra thẳng bằng tên chất).");
   }
@@ -87,13 +100,13 @@ async function ask(
     model: MODEL,
     contents: [
       ...history.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
-      { role: "user", parts: [{ text: withShown(query, shown) }] },
+      { role: "user", parts: [{ text: buildUserMessage({ query, shown, lang, brief }) }] },
     ],
     config: {
       systemInstruction: SYSTEM_PROMPT,
       responseMimeType: "application/json",
       responseJsonSchema: CHAT_SCHEMA,
-      maxOutputTokens: 3000,
+      maxOutputTokens: 10000,
       temperature: 0.3,
       abortSignal: signal,
     },
@@ -104,7 +117,7 @@ async function ask(
     const why = result.promptFeedback?.blockReason ?? result.candidates?.[0]?.finishReason ?? "không rõ";
     throw new Error(`Gemini không trả về nội dung (${why}). Thử diễn đạt khác nhé.`);
   }
-  let data: { reply?: unknown; compounds?: unknown };
+  let data: { reply?: unknown; compounds?: unknown; mechanismTitle?: unknown; steps?: unknown };
   try {
     data = JSON.parse(text);
   } catch {
@@ -119,7 +132,7 @@ async function ask(
       note: str(c?.note, 400),
     }))
     .filter((c: CompoundRequest) => c.query || c.smiles);
-  return { reply: str(data.reply, 2000), items };
+  return { reply: str(data.reply, 2000), items, mechanismTitle: data.mechanismTitle, steps: data.steps };
 }
 
 // ---------------------------------------------------------------- routes
@@ -129,12 +142,15 @@ app.get(["/", "/api/health"], (_req: Request, res: Response) => {
 });
 
 app.post("/api/chat", async (req: Request, res: Response) => {
-  const body = (req.body ?? {}) as { query?: unknown; history?: unknown; shown?: unknown };
+  const body = (req.body ?? {}) as { query?: unknown; history?: unknown; shown?: unknown; lang?: unknown; topic?: unknown };
   const query = str(body.query, 500);
   if (!query) return void res.status(400).json({ error: "Hãy nhập câu hỏi hoặc tên chất." });
   if (limited(req.ip || "local")) return void res.status(429).json({ error: "Bạn hỏi hơi nhanh, đợi một chút nhé." });
 
   const history = sanitizeHistory(body.history);
+  const lang: Lang = body.lang === "en" || body.lang === "fr" ? body.lang : "vi";
+  const topic = str(body.topic, 40);
+  const brief = Object.hasOwn(TOPIC_BRIEFS, topic) ? TOPIC_BRIEFS[topic] : undefined;
   const shown = (Array.isArray(body.shown) ? body.shown : []).slice(0, 6).map((s) => str(s, 80)).filter(Boolean);
   const ctrl = new AbortController();
   res.on("close", () => {
@@ -142,7 +158,7 @@ app.post("/api/chat", async (req: Request, res: Response) => {
   });
 
   try {
-    const { reply, items } = await ask(query, history, shown, ctrl.signal);
+    const { reply, items, mechanismTitle, steps } = await ask(query, history, shown, lang, brief, topic, ctrl.signal);
 
     const found = await Promise.all(
       items.map(async (it) => {
@@ -155,16 +171,19 @@ app.post("/api/chat", async (req: Request, res: Response) => {
     );
 
     const molecules = found.flatMap((f) => (f.mol ? [f.mol] : []));
-    const warnings = found.flatMap((f) => {
+    const warnings: string[] = found.flatMap((f) => {
       if (!f.mol) return [`Không dựng được "${f.it.query || f.it.smiles}"${f.err ? `: ${f.err}` : " (PubChem không có chất này)"}.`];
       if (f.mol.dimension === "2d") return [`${f.mol.title}: PubChem không có cấu dạng 3D nên mô hình nằm phẳng.`];
       return [];
     });
 
+    const mechanism = await buildMechanism(mechanismTitle, steps, warnings);
+
     const out: ChatResponse = {
-      reply: reply || (molecules.length ? "" : "Mình chưa tìm thấy chất này trên PubChem."),
+      reply: reply || (molecules.length || mechanism ? "" : "Mình chưa tìm thấy chất này trên PubChem."),
       molecules,
       warnings,
+      ...(mechanism ? { mechanism } : {}),
     };
     res.json(out);
   } catch (err) {
