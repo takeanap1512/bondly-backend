@@ -104,6 +104,10 @@ export function buildUserMessage(opts: { query: string; shown: string[]; lang: L
   const parts = [`[Interface language: ${LANG_NAME[opts.lang]}]`];
   if (opts.shown.length) parts.push(`[Molecules currently displayed: ${opts.shown.join(", ")}]`);
   parts.push(opts.query);
+  // Tên trần ("ATP", "glucose") không phải câu: nhắc lại ở cuối để model nhỏ không tự đoán ngôn ngữ theo tên tiếng Anh.
+  if (opts.query.trim().split(/\s+/).length <= 3 && !/[?？]/.test(opts.query)) {
+    parts.push(`[The query above is only a name or formula, not a sentence. Write every text field in ${LANG_NAME[opts.lang]}.]`);
+  }
   if (opts.brief) {
     parts.push(`[Mechanism brief: the user picked a ready-made topic. You MUST fill steps (5 to 7). Follow this brief closely.]\n${opts.brief}`);
   }
