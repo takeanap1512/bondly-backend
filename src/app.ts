@@ -62,6 +62,7 @@ function errorMessage(err: unknown): string {
     if (err.status === 401 || err.status === 403 || /api key/i.test(text)) {
       return "Backend chưa có GEMINI_API_KEY hợp lệ. Hãy đặt biến môi trường rồi chạy lại.";
     }
+    if (err.status === 503) return "Gemini đang quá tải, thử lại sau ít giây nhé.";
     if (err.status === 429) return "Gemini đang bị giới hạn tốc độ hoặc hết quota, thử lại sau ít giây.";
     if (err.status === 404) return `Không tìm thấy model "${MODEL}". Đặt GEMINI_MODEL thành một model có trong tài khoản của bạn.`;
     return `Lỗi Gemini (${err.status}): ${text.slice(0, 300)}`;
@@ -70,6 +71,19 @@ function errorMessage(err: unknown): string {
 }
 
 // ---------------------------------------------------------------- Gemini
+
+/** Gemini thỉnh thoảng trả 503 (quá tải) hoặc 500: thử lại tối đa 2 lần với thời gian chờ tăng dần. */
+async function withRetry<T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const transient = err instanceof ApiError && (err.status === 503 || err.status === 500);
+      if (!transient || attempt >= 2 || signal.aborted) throw err;
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+}
 
 /** Gemini trả lời câu hỏi và chỉ ra các chất cần dựng 3D. */
 interface Asked {
@@ -96,7 +110,7 @@ async function ask(
   }
 
   const ai = new GoogleGenAI({ apiKey });
-  const result = await ai.models.generateContent({
+  const result = await withRetry(() => ai.models.generateContent({
     model: MODEL,
     contents: [
       ...history.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
@@ -110,7 +124,7 @@ async function ask(
       temperature: 0.3,
       abortSignal: signal,
     },
-  });
+  }), signal);
 
   const text = result.text;
   if (!text) {
