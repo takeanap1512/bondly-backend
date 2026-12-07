@@ -40,7 +40,7 @@ Chất không có cấu dạng 3D trên PubChem (muối, ion như NaCl) trả v�
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
 | `GEMINI_API_KEY` | – | Bắt buộc khi chạy thật ([Google AI Studio](https://aistudio.google.com/apikey)) |
-| `GEMINI_MODELS` | `gemini-3.8-flash` | Danh sách model, cách nhau bằng dấu phẩy: xoay vòng từng request, gặp 429/503 thì tự đổi model kế |
+| `GEMINI_MODELS` | `gemini-3.8-flash` | Danh sách model, cách nhau bằng dấu phẩy: thứ tự ưu tiên: model đầu được dùng trước, gặp 429/503/404 thì bỏ qua model đó một lúc và dùng model kế |
 | `FRONTEND_ORIGIN` | `http://localhost:3000` | Origin frontend được gọi API (CORS), cách nhau bằng dấu phẩy |
 | `PORT` | `4000` | Cổng khi chạy local |
 | `RATE_LIMIT_PER_MIN` | `8` | Số request/phút/IP (best-effort, bộ nhớ mỗi instance) |

@@ -8,13 +8,12 @@ import { buildUserMessage, CHAT_SCHEMA, SYSTEM_PROMPT } from "./prompt";
 import { TOPIC_BRIEFS } from "./topics";
 import type { ChatResponse, ChatTurn, Lang } from "./types";
 
-// Danh sách model xoay vòng (phân tách bằng dấu phẩy). Mỗi model có quota free riêng nên chia tải giữa chúng.
+// Danh sách model theo thứ tự ưu tiên (phân tách bằng dấu phẩy). Mỗi model có quota free riêng; model bị 429/503 sẽ được bỏ qua một lúc.
 const MODELS = (process.env.GEMINI_MODELS || process.env.GEMINI_MODEL || "gemini-3.8-flash")
   .split(",")
   .map((m) => m.trim())
   .filter(Boolean);
 const MODEL = MODELS.join(", ");
-let rr = 0;
 const LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 8);
 const MAX_HISTORY = 10; // số lượt gần nhất gửi kèm cho Gemini
 
@@ -79,25 +78,34 @@ function errorMessage(err: unknown): string {
 // ---------------------------------------------------------------- Gemini
 
 /**
- * Xoay vòng model: mỗi request bắt đầu từ model kế tiếp (round-robin); nếu model đó trả 503/500/429/404
- * thì đổi ngay sang model sau trong danh sách. Hết một vòng mà vẫn lỗi thì chờ chút rồi thử lại một vòng nữa.
+ * Chọn model theo thứ tự ưu tiên trong GEMINI_MODELS (model đầu = ưu tiên cao nhất) và nhớ model nào đang bị chặn:
+ * 429 -> nghỉ 60 s (hết RPM) hoặc 30 phút nếu là hạn mức theo ngày; 503/500 -> nghỉ 20 s; 404 -> nghỉ 24 h.
+ * Mỗi request thử mỗi model tối đa một lần, nên một lượt hỏi không đốt quota của cả danh sách.
  */
+const blockedUntil = new Map<string, number>();
+
+function block(model: string, err: ApiError) {
+  const text = err.message ?? "";
+  const ms = err.status === 404 ? 86_400_000 : err.status === 429 ? (/per ?day|PerDay|daily/i.test(text) ? 1_800_000 : 60_000) : 20_000;
+  blockedUntil.set(model, Date.now() + ms);
+}
+
 async function withModels<T>(fn: (model: string) => Promise<T>, signal: AbortSignal): Promise<T> {
-  const start = rr++ % MODELS.length;
+  const now = Date.now();
+  let order = MODELS.filter((m) => (blockedUntil.get(m) ?? 0) <= now);
+  // Tất cả đang nghỉ: thử model sắp hết nghỉ sớm nhất một lần thay vì từ chối ngay.
+  if (!order.length) order = [[...MODELS].sort((x, y) => (blockedUntil.get(x) ?? 0) - (blockedUntil.get(y) ?? 0))[0]];
   let last: unknown;
-  for (let round = 0; round < 2; round++) {
-    for (let i = 0; i < MODELS.length; i++) {
-      const model = MODELS[(start + i) % MODELS.length];
-      try {
-        return await fn(model);
-      } catch (err) {
-        last = err;
-        const next = err instanceof ApiError && [429, 500, 503, 404].includes(err.status ?? 0);
-        if (!next || signal.aborted) throw err;
-        console.warn(`[gemini] ${model} -> ${(err as ApiError).status}, đổi model`);
-      }
+  for (const model of order) {
+    try {
+      return await fn(model);
+    } catch (err) {
+      last = err;
+      const retryable = err instanceof ApiError && [429, 500, 503, 404].includes(err.status ?? 0);
+      if (!retryable || signal.aborted) throw err;
+      block(model, err as ApiError);
+      console.warn(`[gemini] ${model} -> ${(err as ApiError).status}, đổi model`);
     }
-    await new Promise((r) => setTimeout(r, 1500));
   }
   throw last;
 }
