@@ -39,6 +39,8 @@ export interface ChatResponse {
   molecules: MoleculeData[];
   warnings: string[];
   mechanism?: Mechanism;
+  /** Model Gemini đã trả lời câu này (để biết câu sai/chậm do model nào). */
+  model?: string;
 }
 
 // ---------------------------------------------------------------- cơ chế từng bước

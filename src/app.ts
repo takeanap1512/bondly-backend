@@ -94,21 +94,24 @@ function block(model: string, err: ApiError) {
   blockedUntil.set(model, Date.now() + ms);
 }
 
-async function withModels<T>(fn: (model: string) => Promise<T>, signal: AbortSignal): Promise<T> {
+async function withModels<T>(fn: (model: string) => Promise<T>, signal: AbortSignal): Promise<{ value: T; model: string }> {
   const now = Date.now();
   let order = MODELS.filter((m) => (blockedUntil.get(m) ?? 0) <= now);
   // Tất cả đang nghỉ: thử model sắp hết nghỉ sớm nhất một lần thay vì từ chối ngay.
   if (!order.length) order = [[...MODELS].sort((x, y) => (blockedUntil.get(x) ?? 0) - (blockedUntil.get(y) ?? 0))[0]];
   let last: unknown;
   for (const model of order) {
+    const t0 = Date.now();
     try {
-      return await fn(model);
+      const value = await fn(model);
+      console.log(`[gemini] ${model} ok ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+      return { value, model };
     } catch (err) {
       last = err;
       const retryable = err instanceof ApiError && [429, 500, 503, 404].includes(err.status ?? 0);
       if (!retryable || signal.aborted) throw err;
       block(model, err as ApiError);
-      console.warn(`[gemini] ${model} -> ${(err as ApiError).status}, đổi model`);
+      console.warn(`[gemini] ${model} -> ${(err as ApiError).status} sau ${((Date.now() - t0) / 1000).toFixed(1)}s, đổi model`);
     }
   }
   throw last;
@@ -116,6 +119,7 @@ async function withModels<T>(fn: (model: string) => Promise<T>, signal: AbortSig
 
 /** Gemini trả lời câu hỏi và chỉ ra các chất cần dựng 3D. */
 interface Asked {
+  model?: string;
   reply: string;
   items: CompoundRequest[];
   mechanismTitle: unknown;
@@ -157,7 +161,7 @@ async function ask(
         ...(think && THINKING ? { thinkingConfig: { thinkingLevel: THINKING } } : {}),
       },
     });
-  const result = await withModels(async (model) => {
+  const { value: result, model: modelUsed } = await withModels(async (model) => {
     try {
       return await call(model, !noThinking.has(model));
     } catch (err) {
@@ -190,7 +194,7 @@ async function ask(
       note: str(c?.note, 400),
     }))
     .filter((c: CompoundRequest) => c.query || c.smiles);
-  return { reply: str(data.reply, 2000), items, mechanismTitle: data.mechanismTitle, steps: data.steps };
+  return { model: modelUsed, reply: str(data.reply, 2000), items, mechanismTitle: data.mechanismTitle, steps: data.steps };
 }
 
 // ---------------------------------------------------------------- routes
@@ -216,7 +220,7 @@ app.post("/api/chat", async (req: Request, res: Response) => {
   });
 
   try {
-    const { reply, items, mechanismTitle, steps } = await ask(query, history, shown, lang, brief, topic, ctrl.signal);
+    const { reply, items, mechanismTitle, steps, model } = await ask(query, history, shown, lang, brief, topic, ctrl.signal);
 
     const found = await Promise.all(
       items.map(async (it) => {
@@ -242,6 +246,7 @@ app.post("/api/chat", async (req: Request, res: Response) => {
       molecules,
       warnings,
       ...(mechanism ? { mechanism } : {}),
+      ...(model ? { model } : {}),
     };
     res.json(out);
   } catch (err) {
