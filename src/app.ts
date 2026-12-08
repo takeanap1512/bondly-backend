@@ -1,6 +1,6 @@
 import express, { type Request, type Response } from "express";
 import cors from "cors";
-import { ApiError, GoogleGenAI } from "@google/genai";
+import { ApiError, GoogleGenAI, type ThinkingLevel } from "@google/genai";
 import { resolveCompound, type CompoundRequest } from "./chem";
 import { buildMechanism } from "./mechanism";
 import { mockMechanism } from "./mock";
@@ -14,6 +14,10 @@ const MODELS = (process.env.GEMINI_MODELS || process.env.GEMINI_MODEL || "gemini
   .map((m) => m.trim())
   .filter(Boolean);
 const MODEL = MODELS.join(", ");
+// Mức "suy nghĩ" của Gemini trước khi trả lời: giúp đúng hơn về hóa sinh, đổi bằng GEMINI_THINKING=minimal|low|medium|high|off.
+const THINKING_ENV = (process.env.GEMINI_THINKING || "low").toLowerCase();
+const THINKING = THINKING_ENV === "off" ? undefined : (THINKING_ENV.toUpperCase() as ThinkingLevel);
+const noThinking = new Set<string>();
 const LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 8);
 const MAX_HISTORY = 10; // số lượt gần nhất gửi kèm cho Gemini
 
@@ -135,21 +139,36 @@ async function ask(
   }
 
   const ai = new GoogleGenAI({ apiKey });
-  const result = await withModels((model) => ai.models.generateContent({
-    model,
-    contents: [
-      ...history.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
-      { role: "user", parts: [{ text: buildUserMessage({ query, shown, lang, brief }) }] },
-    ],
-    config: {
-      systemInstruction: SYSTEM_PROMPT,
-      responseMimeType: "application/json",
-      responseJsonSchema: CHAT_SCHEMA,
-      maxOutputTokens: 10000,
-      temperature: 0.3,
-      abortSignal: signal,
-    },
-  }), signal);
+  const contents = [
+    ...history.map((t) => ({ role: t.role, parts: [{ text: t.text }] })),
+    { role: "user", parts: [{ text: buildUserMessage({ query, shown, lang, brief }) }] },
+  ];
+  const call = (model: string, think: boolean) =>
+    ai.models.generateContent({
+      model,
+      contents,
+      config: {
+        systemInstruction: SYSTEM_PROMPT,
+        responseMimeType: "application/json",
+        responseJsonSchema: CHAT_SCHEMA,
+        maxOutputTokens: 12000,
+        temperature: 0.3,
+        abortSignal: signal,
+        ...(think && THINKING ? { thinkingConfig: { thinkingLevel: THINKING } } : {}),
+      },
+    });
+  const result = await withModels(async (model) => {
+    try {
+      return await call(model, !noThinking.has(model));
+    } catch (err) {
+      // 400 khi đang bật thinking (thường do model không nhận thinkingConfig): ghi nhớ rồi gọi lại chính model đó không có thinking.
+      if (THINKING && !noThinking.has(model) && err instanceof ApiError && err.status === 400) {
+        noThinking.add(model);
+        return call(model, false);
+      }
+      throw err;
+    }
+  }, signal);
 
   const text = result.text;
   if (!text) {
