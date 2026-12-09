@@ -23,6 +23,7 @@ export interface MoleculeData {
   smiles: string;
   note: string; // chú thích ngắn do Gemini viết
   dimension: "3d" | "2d"; // "2d" = PubChem không có cấu dạng 3D, tọa độ nằm phẳng
+  source?: "pubchem" | "nci"; // nguồn cấu trúc: PubChem, hoặc NCI CADD khi PubChem không có/chỉ có 2D (cid âm)
   atoms: AtomData[];
   bonds: BondData[];
   sdf: string;

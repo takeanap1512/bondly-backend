@@ -94,11 +94,94 @@ export function parseSdf(sdf: string): { atoms: AtomData[]; bonds: BondData[] } 
   return { atoms, bonds };
 }
 
-/** Tra PubChem và trả về phân tử đầy đủ, hoặc null nếu không tìm thấy. */
+// ---------------------------------------------------------------- dự phòng: NCI CADD (CACTUS)
+// Khi PubChem không có chất (hoặc chỉ có tọa độ 2D như phosphate, sulfate), nhờ NCI CACTUS dựng cấu dạng 3D từ tên hoặc SMILES.
+const CACTUS = "https://cactus.nci.nih.gov/chemical/structure";
+
+async function cactusSdf(id: string | undefined): Promise<string | null> {
+  const key = id?.trim();
+  if (!key) return null;
+  try {
+    const res = await fetch(`${CACTUS}/${encodeURIComponent(key)}/sdf?get3d=true`, {
+      headers: { "User-Agent": "bondly/1.0" },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    return /V2000/.test(text.split(/\r?\n/)[3] ?? "") ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+const is3d = (atoms: AtomData[]) => atoms.length <= 2 || atoms.some((a) => Math.abs(a.z) > 1e-3);
+
+const MASS: Record<string, number> = {
+  H: 1.008, Li: 6.94, B: 10.81, C: 12.011, N: 14.007, O: 15.999, F: 18.998, Na: 22.99, Mg: 24.305, Al: 26.982,
+  Si: 28.085, P: 30.974, S: 32.06, Cl: 35.45, K: 39.098, Ca: 40.078, Mn: 54.938, Fe: 55.845, Co: 58.933,
+  Ni: 58.693, Cu: 63.546, Zn: 65.38, Se: 78.971, Br: 79.904, Mo: 95.95, I: 126.904,
+};
+
+/** Công thức theo quy ước Hill (C, H rồi theo thứ tự chữ cái) và khối lượng mol tính từ danh sách nguyên tử. */
+function formulaOf(atoms: AtomData[]): { formula: string; weight: string } {
+  const count = new Map<string, number>();
+  for (const a of atoms) count.set(a.el, (count.get(a.el) ?? 0) + 1);
+  const rest = [...count.keys()].filter((e) => e !== "C" && e !== "H").sort();
+  const order = count.has("C") ? ["C", ...(count.has("H") ? ["H"] : []), ...rest] : [...count.keys()].sort();
+  const formula = order.map((e) => e + (count.get(e)! > 1 ? count.get(e) : "")).join("");
+  const known = [...count.keys()].every((e) => MASS[e] !== undefined);
+  const weight = known ? [...count].reduce((sum, [e, n]) => sum + MASS[e] * n, 0).toFixed(2) : "";
+  return { formula, weight };
+}
+
+/** Mã định danh âm, ổn định theo tên, để không trùng với CID của PubChem. */
+function nciId(key: string): number {
+  let h = 0;
+  for (const ch of key.toLowerCase()) h = (h * 31 + ch.charCodeAt(0)) % 2_000_000_000;
+  return -(h + 1);
+}
+
+async function fromCactus(req: CompoundRequest): Promise<MoleculeData | null> {
+  for (const id of [req.query, req.smiles]) {
+    const sdf = await cactusSdf(id);
+    if (!sdf) continue;
+    let parsed: { atoms: AtomData[]; bonds: BondData[] };
+    try {
+      parsed = parseSdf(sdf);
+    } catch {
+      continue;
+    }
+    const { formula, weight } = formulaOf(parsed.atoms);
+    return {
+      cid: nciId(id!.trim()),
+      title: req.query || req.smiles || "",
+      nameVi: req.nameVi?.slice(0, 80) || "",
+      formula,
+      weight,
+      iupac: "",
+      smiles: req.smiles ?? "",
+      note: req.note?.slice(0, 400) || "",
+      dimension: is3d(parsed.atoms) ? "3d" : "2d",
+      source: "nci",
+      atoms: parsed.atoms,
+      bonds: parsed.bonds,
+      sdf,
+    };
+  }
+  return null;
+}
+
+/** Tra PubChem; nếu không có chất thì dùng NCI CADD. Trả về null khi cả hai đều không có. */
 export async function resolveCompound(req: CompoundRequest): Promise<MoleculeData | null> {
   const cid = await findCid(req);
-  if (!cid) return null;
+  if (cid) {
+    const mol = await fromPubchem(cid, req);
+    if (mol) return mol;
+  }
+  return fromCactus(req);
+}
 
+async function fromPubchem(cid: number, req: CompoundRequest): Promise<MoleculeData | null> {
   const [propRes, res3d] = await Promise.all([
     pubchem(`/compound/cid/${cid}/property/Title,MolecularFormula,MolecularWeight,IUPACName,ConnectivitySMILES/JSON`),
     pubchem(`/compound/cid/${cid}/SDF?record_type=3d`),
@@ -112,13 +195,34 @@ export async function resolveCompound(req: CompoundRequest): Promise<MoleculeDat
     sdfRes = await pubchem(`/compound/cid/${cid}/SDF`);
   }
   if (!sdfRes.ok) return null;
-  const sdf = await sdfRes.text();
-  const { atoms, bonds } = parseSdf(sdf);
+  let sdf = await sdfRes.text();
+  let { atoms, bonds } = parseSdf(sdf);
 
   let p: Record<string, string | number> = {};
   if (propRes.ok) {
     const json = (await propRes.json()) as { PropertyTable?: { Properties?: Record<string, string | number>[] } };
     p = json.PropertyTable?.Properties?.[0] ?? {};
+  }
+  const smiles = String(p.ConnectivitySMILES ?? req.smiles ?? "");
+
+  if (dimension === "2d" && atoms.length > 2) {
+    // PubChem chỉ có hình phẳng: thử dựng 3D từ SMILES (hoặc tên) qua NCI, giữ nguyên thông tin của PubChem.
+    for (const id of [smiles, req.query]) {
+      const alt = await cactusSdf(id);
+      if (!alt) continue;
+      try {
+        const parsed = parseSdf(alt);
+        if (is3d(parsed.atoms)) {
+          sdf = alt;
+          atoms = parsed.atoms;
+          bonds = parsed.bonds;
+          dimension = "3d";
+          break;
+        }
+      } catch {
+        /* thử nguồn kế tiếp */
+      }
+    }
   }
 
   return {
@@ -128,9 +232,10 @@ export async function resolveCompound(req: CompoundRequest): Promise<MoleculeDat
     formula: String(p.MolecularFormula ?? ""),
     weight: String(p.MolecularWeight ?? ""),
     iupac: String(p.IUPACName ?? ""),
-    smiles: String(p.ConnectivitySMILES ?? req.smiles ?? ""),
+    smiles,
     note: req.note?.slice(0, 400) || "",
     dimension,
+    source: "pubchem",
     atoms,
     bonds,
     sdf,
